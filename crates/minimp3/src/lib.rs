@@ -38,14 +38,18 @@ extern crate alloc;
 extern crate std;
 
 pub use error::Error;
+
 pub use minimp3_sys as ffi;
 
-use alloc::boxed::Box;
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::mem;
-use slice_ring_buffer::SliceRingBuffer;
+
 #[cfg(feature = "std")]
-use std::io;
+use std::io::{self, Read};
+use std::vec;
+use zeroize::{Zeroize, Zeroizing};
+pub mod synchro_ring;
+use crate::synchro_ring::SecureRing;
 
 mod error;
 
@@ -59,9 +63,44 @@ const REFILL_TRIGGER: usize = MAX_SAMPLES_PER_FRAME * 8;
 #[derive(Debug)]
 pub struct Decoder<R> {
     reader: R,
-    buffer: SliceRingBuffer<u8>,
-    buffer_refill: Box<[u8; MAX_SAMPLES_PER_FRAME * 5]>,
+    buffer: SecureRing,
+    linear_head: Zeroizing<Vec<u8>>,
     decoder: Box<ffi::mp3dec_t>,
+}
+
+#[repr(transparent)]
+#[derive(Debug)]
+pub struct FrameInfo(pub ffi::mp3dec_frame_info_t);
+
+impl FrameInfo {
+    #[inline]
+    pub fn zeroed() -> Self {
+        // minimp3 expects zero-initialized memory
+        Self(unsafe { mem::zeroed() })
+    }
+
+    #[inline]
+    pub fn as_mut_ptr(&mut self) -> *mut ffi::mp3dec_frame_info_t {
+        &mut self.0
+    }
+
+    #[inline]
+    pub fn inner(&self) -> &ffi::mp3dec_frame_info_t {
+        &self.0
+    }
+}
+
+impl Drop for FrameInfo {
+    fn drop(&mut self) {
+        // Securely wipe the bytes of the frame-info on scope exit.
+        let p = self as *mut FrameInfo as *mut u8;
+        let n = mem::size_of::<FrameInfo>();
+        if n != 0 {
+            unsafe {
+                std::slice::from_raw_parts_mut(p, n).zeroize();
+            }
+        }
+    }
 }
 
 // Explicitly impl [Send] for [Decoder]s. This isn't a great idea and should
@@ -93,8 +132,8 @@ impl<R> Decoder<R> {
 
         Self {
             reader,
-            buffer: SliceRingBuffer::with_capacity(BUFFER_SIZE),
-            buffer_refill: Box::new([0; MAX_SAMPLES_PER_FRAME * 5]),
+            buffer: SecureRing::with_capacity(BUFFER_SIZE),
+            linear_head: Zeroizing::new(vec![0u8; BUFFER_SIZE]),
             decoder: minidec,
         }
     }
@@ -116,44 +155,69 @@ impl<R> Decoder<R> {
     }
 
     fn decode_frame(&mut self) -> Result<Frame, Error> {
-        let mut frame_info = unsafe { mem::zeroed() };
+        // Zero-initialized, securely wiped on drop
+        let mut frame_info = FrameInfo::zeroed();
+
+        // Prepare output PCM; minimp3 will fill it
         let mut pcm = Vec::with_capacity(MAX_SAMPLES_PER_FRAME);
+
+        // Prefer zero-copy when the ring head is contiguous; otherwise linearize s1||s2
+        let (ptr, len, linearized) = if let Some(head) = self.buffer.contiguous_head() {
+            // head is &[] when empty — ptr is valid for len=0
+            (head.as_ptr(), head.len(), 0usize)
+        } else {
+            let (s1, s2) = self.buffer.as_slices();
+            let n = s1.len() + s2.len();
+            // Copy into reusable scratch (ensure linear_head >= BUFFER_SIZE)
+            self.linear_head[..s1.len()].copy_from_slice(s1);
+            self.linear_head[s1.len()..n].copy_from_slice(s2);
+            (self.linear_head.as_ptr(), n, n) // keep count of copied bytes
+        };
+
+        // Decode one frame
         let samples: usize = unsafe {
             ffi::mp3dec_decode_frame(
                 &mut *self.decoder,
-                self.buffer.as_ptr(),
-                self.buffer.len() as _,
+                ptr,
+                len as _,
                 pcm.as_mut_ptr(),
-                &mut frame_info,
+                frame_info.as_mut_ptr(), // <-- wrapper hands out the raw pointer
             ) as _
         };
 
         if samples > 0 {
             unsafe {
-                pcm.set_len(samples * frame_info.channels as usize);
+                // Use the info reported by minimp3 for the channel count
+                pcm.set_len(samples * frame_info.inner().channels as usize);
             }
         }
 
-        let frame = Frame {
-            data: pcm,
-            sample_rate: frame_info.hz,
-            channels: frame_info.channels as usize,
-            layer: frame_info.layer as usize,
-            bitrate: frame_info.bitrate_kbps,
-        };
+        // Consume exactly what minimp3 says it used from the front of the ring
+        let used = frame_info.inner().frame_bytes as usize;
+        let avail = self.buffer.len();
+        self.buffer.consume_zeroize(used.min(avail));
 
-        let current_len = self.buffer.len();
-        self.buffer
-            .truncate_front(current_len - frame_info.frame_bytes as usize);
+        // If we linearized into the scratch buffer, optionally scrub the part actually
+        // used
+        if linearized != 0 && used != 0 {
+            self.linear_head[..used.min(linearized)].zeroize();
+        }
 
+        // Build the frame metadata/result
         if samples == 0 {
-            if frame_info.frame_bytes > 0 {
+            if used > 0 {
                 Err(Error::SkippedData)
             } else {
                 Err(Error::InsufficientData)
             }
         } else {
-            Ok(frame)
+            Ok(Frame {
+                data: pcm,
+                sample_rate: frame_info.inner().hz,
+                channels: frame_info.inner().channels as usize,
+                layer: frame_info.inner().layer as usize,
+                bitrate: frame_info.inner().bitrate_kbps,
+            })
         }
     }
 }
@@ -227,10 +291,22 @@ impl<R: io::Read> Decoder<R> {
         }
     }
 
-    fn refill(&mut self) -> Result<usize, io::Error> {
-        let read_bytes = self.reader.read(&mut self.buffer_refill[..])?;
-        self.buffer.extend(self.buffer_refill[..read_bytes].iter());
+    fn refill(&mut self) -> Result<usize, io::Error>
+    where
+        R: Read,
+    {
+        let (s1, s2) = self.buffer.free_slices_mut(); // tail regions via one_past_last(..)
+        if s1.is_empty() && s2.is_empty() {
+            return Ok(0);
+        }
 
-        Ok(read_bytes)
+        let n1 = self.reader.read(s1)?;
+        if n1 < s1.len() || s2.is_empty() {
+            self.buffer.did_write(n1);
+            return Ok(n1);
+        }
+        let n2 = self.reader.read(s2)?;
+        self.buffer.did_write(n1 + n2);
+        Ok(n1 + n2)
     }
 }
