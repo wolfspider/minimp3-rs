@@ -1,4 +1,7 @@
 *.swp
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/target/
 /target/
 **/*.rs.bk
 *.idea
